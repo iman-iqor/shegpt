@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VeriClaim report, team shegpt</title>
+<style>
+  @page { size: A4; margin: 18mm 16mm; }
+  body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10.5pt; line-height: 1.45; color: #14213D; }
+  h1 { font-size: 24pt; margin: 0 0 4pt; }
+  h2 { font-size: 14pt; margin: 18pt 0 6pt; border-bottom: 1.5pt solid #1F5FD1; padding-bottom: 2pt; break-after: avoid; }
+  h3 { font-size: 11.5pt; margin: 12pt 0 4pt; break-after: avoid; }
+  p, li { margin: 0 0 5pt; }
+  .sub { color: #4A5568; font-size: 11pt; margin-bottom: 14pt; }
+  table { border-collapse: collapse; width: 100%; margin: 4pt 0 8pt; break-inside: avoid; }
+  th, td { border: 0.75pt solid #C9CED8; padding: 3pt 6pt; text-align: left; vertical-align: top; }
+  th { background: #E4ECFA; }
+  td.n { text-align: right; white-space: nowrap; }
+  code, pre { font-family: Consolas, "Courier New", monospace; font-size: 9pt; }
+  pre { background: #F2F3F6; padding: 6pt 8pt; border-radius: 3pt; white-space: pre-wrap; break-inside: avoid; }
+  .box { background: #F2F3F6; border-left: 3pt solid #1F5FD1; padding: 6pt 10pt; margin: 8pt 0; }
+</style>
+</head>
+<body>
+
+<h1>VeriClaim</h1>
+<p class="sub">Traceable car-insurance claim decisions. Team shegpt: Iman Iqor and Ismail Chakankar. HackShield Graduate Hackathon 2026, Data &amp; AI Challenge. Code: github.com/iman-iqor/shegpt, branch <code>BRANCH_shegpt</code>.</p>
+
+<div class="box">
+<b>Summary.</b> VeriClaim turns a claim file (form, policy, damage photos, repair estimate) into a decision that cites the evidence it rests on. Specialist agents extract evidence with IDs; a blind arbiter decides from that evidence only; a validator rejects any invented citation; every uncertain case goes to a human. On 16 held-out claims: 100&nbsp;% correct decisions and routes, 0&nbsp;% invalid citations. Under 158 deliberate perturbations: 100&nbsp;% handled safely, 0 crashes. Runs offline, 0&nbsp;EUR per claim.
+</div>
+
+<h2>1. Architecture</h2>
+<table>
+<tr><th>Stage</th><th>Module</th><th>Method</th></tr>
+<tr><td>Input validation</td><td><code>vericlaim/validation.py</code></td><td>Strict Pydantic schemas for claim and policy</td></tr>
+<tr><td>Form and policy agent</td><td><code>agents/form_agent.py</code></td><td>Deterministic extraction</td></tr>
+<tr><td>Estimate agent</td><td><code>agents/estimate_agent.py</code></td><td>Text or PDF (pypdf) + regular expressions</td></tr>
+<tr><td>Image agent</td><td><code>agents/image_agent.py</code></td><td>EfficientNet-B0 fine-tuned by us on VehiDE (local, no LLM)</td></tr>
+<tr><td>EvidenceStore</td><td><code>vericlaim/models.py</code></td><td>Every fact as <code>ev-…</code> ID, source, confidence</td></tr>
+<tr><td>Fraud scoring</td><td><code>vericlaim/fraud.py</code></td><td>4 contradiction rules, score = 1 − 0.95 × 0.4<sup>n</sup>, review at ≥ 0.5</td></tr>
+<tr><td>Contract retrieval</td><td><code>vericlaim/rag.py</code></td><td>BM25 over contract clauses C-01 to C-05</td></tr>
+<tr><td>Arbiter</td><td><code>vericlaim/arbiter.py</code></td><td>Reads the EvidenceStore only; 5 clauses as fixed rules</td></tr>
+<tr><td>Citation validator</td><td><code>arbiter.invalid_citations</code></td><td>Unknown ID → <code>citation_invalid</code>, human review, no amount</td></tr>
+<tr><td>Draft letter</td><td><code>vericlaim/letter.py</code></td><td>French template, marked “PROJET À VALIDER”, never sent</td></tr>
+<tr><td>Human review</td><td><code>app/portal.py</code></td><td>Streamlit queue; decision + mandatory reason, append-only log</td></tr>
+</table>
+<p><b>Deterministic vs probabilistic.</b> Only the image model is probabilistic. Image findings support a covered decision only at confidence ≥ 0.8 and never trigger fraud review.</p>
+<p><b>Routing rules.</b> C-02 mechanical failure → not covered. Fraud risk high → fraud review (C-04). Missing or unreadable evidence, or fraud not assessable → human review (C-03). Covered → eligible = min(declared, estimate) − deductible (C-01, C-05).</p>
+
+<h2>2. Required synthetic cases (<code>data/synthetic-dataset/</code>)</h2>
+<table>
+<tr><th>Claim</th><th>Expected</th><th>VeriClaim output</th><th>Citations</th></tr>
+<tr><td style="white-space:nowrap">CLM-SYN-001</td><td>covered, automatic, low risk, deductible</td><td>covered, automatic, fraud 0.05 (low), 1,550 EUR = 1,850 − 300</td><td>ev-form-incident-date, ev-policy-period, ev-policy-coverage, ev-form-declared-amount, ev-pdf-repair-estimate-amount, ev-policy-deductible, C-01, C-05</td></tr>
+<tr><td style="white-space:nowrap">CLM-SYN-002</td><td>human review, missing piece</td><td>undetermined, human review, fraud unscored: no repair estimate provided</td><td>ev-form-description, ev-form-incident-type, C-03</td></tr>
+<tr><td style="white-space:nowrap">CLM-SYN-003</td><td>fraud review, contradictions, no accusation</td><td>undetermined, fraud review, 0.85: estimate dated before incident; 1,850 vs 9,800 EUR. “A signal is not proof of fraud.”</td><td>ev-pdf-repair-estimate-date, ev-form-incident-date, ev-pdf-repair-estimate-amount, ev-form-declared-amount, C-01, C-04</td></tr>
+<tr><td style="white-space:nowrap">CLM-SYN-004</td><td>not covered, exclusion clause</td><td>not covered, automatic: mechanical failure excluded</td><td>ev-form-incident-type, ev-form-description, C-02</td></tr>
+</table>
+<p>All 4 match (decision accuracy 100&nbsp;%, route accuracy 100&nbsp;%). Full outputs: <code>results/per-claim-synthetic-dataset.json</code>, <code>results/metrics-dev.md</code>, example: <code>results/example-decision.json</code>.</p>
+
+<h2>3. Evaluation protocol</h2>
+<p>16 synthetic claims in <code>data/test-split/</code> were written before tuning and never used to adjust rules or thresholds (half the estimates are real PDF files). The 4 public cases are the dev set. Command: <code>python -m eval.run_eval --pipeline real --split test-split</code>, local image model, commit recorded in each results file.</p>
+
+<h3>Decision and routing (test split, 16 claims)</h3>
+<table>
+<tr><th>Metric</th><th>Value</th></tr>
+<tr><td>Decision accuracy</td><td class="n">100 %</td></tr>
+<tr><td>Route accuracy; precision / recall per route (automatic, human, fraud)</td><td class="n">100 %; 1.0 / 1.0 each</td></tr>
+<tr><td>Route confusion (expected → predicted)</td><td class="n">9 auto, 3 human, 4 fraud, 0 off-diagonal</td></tr>
+<tr><td>Human or fraud review rate (abstention)</td><td class="n">43.8 % (7 of 16)</td></tr>
+<tr><td>Decisions with an invalid citation</td><td class="n">0 %</td></tr>
+<tr><td>Required citations present</td><td class="n">100 %</td></tr>
+<tr><td>Eligible amount exact match</td><td class="n">100 % (7 of 7)</td></tr>
+</table>
+
+<h3>Fraud (13 labelled claims, threshold 0.5)</h3>
+<table>
+<tr><th></th><th>Flagged</th><th>Not flagged</th></tr>
+<tr><td>Labelled fraud</td><td class="n">4</td><td class="n">0</td></tr>
+<tr><td>Labelled not fraud</td><td class="n">0</td><td class="n">9</td></tr>
+</table>
+<p>Precision, recall, F1: 1.0. Score distribution: fraud cases 0.62, others 0.05; risk level (low / high / unknown) correct for all 16. No false positives or negatives on this set, so the threshold is not stress-tested by it. Fraud is never presented as certain: the output says a signal is not proof.</p>
+
+<h3>Extraction and evidence</h3>
+<p>Evidence IDs cited that exist in the EvidenceStore: 100&nbsp;%. Schema errors: 0 (all outputs are Pydantic models). Regenerated outputs: 0 (no LLM in the default path). Image model on 98 held-out real VehiDE photos: damage type accuracy 86.7&nbsp;% (per class 64–100&nbsp;%; weakest: tear); see <code>docs/image-model.md</code>.</p>
+
+<h3>Operations</h3>
+<table>
+<tr><th>Metric</th><th>Value</th></tr>
+<tr><td>Latency per claim, mean / p50 / p95</td><td class="n">158 / 22 / 2,157 ms (p95 = first photo, model load)</td></tr>
+<tr><td>Failure rate on clean claims</td><td class="n">0 %</td></tr>
+<tr><td>Cost per claim</td><td class="n">0 EUR (local model, no API)</td></tr>
+</table>
+
+<h3>Robustness: 158 perturbed runs on the test split</h3>
+<p>Each claim is changed in 11 ways: estimate deleted, unreadable, or a scanned PDF without text; photo removed or corrupted; description emptied; a required field removed; incident before the policy start; estimate dated before the incident; declared amount inflated; and a harmless amount change. Pass rules: blocking problems go to a human (or are declined if excluded), invalid input is rejected, contradictions go to fraud review, the harmless change keeps the same decision. Result: 100&nbsp;% pass, 0 crashes. Errors by stage: estimate agent 45, image agent 13, input validation 16, each reported with its code instead of a guess. Details: <code>results/perturbations-test-split.md</code>.</p>
+<p><b>When something is unavailable.</b> Missing or unreadable photo or estimate → error code, fraud “unscored”, human review (C-03). No PyTorch installed → mock image backend, pipeline still runs. Invented citation → decision rejected.</p>
+
+<h2>4. Limits and risks</h2>
+<ul>
+<li>The test claims were written by the same team as the rules: 100&nbsp;% shows the system does what we designed, not that the design matches real files.</li>
+<li>The image model gives damage type only (VehiDE has no side or severity labels); it cannot catch a wrong-side claim, and it never says “no damage”.</li>
+<li>The fraud score is 4 rules, not a model trained on fraud data; scores are coarse (0.05, 0.62, 0.85).</li>
+<li>Estimates need fixed labels; scanned PDFs are not OCR'd (they go to a human).</li>
+<li>Not measured: claims from outside the team, real insurer files, real fraud rates, reviewer agreement with the system. The optional LLM image backend was not evaluated.</li>
+<li>The review portal has no login.</li>
+</ul>
+
+<h2>5. How to run</h2>
+<pre>python3.12 -m venv .venv &amp;&amp; source .venv/bin/activate
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements.txt
+python -m pytest                     # 96 passed, 1 skipped (needs VehiDE photos)
+python -m vericlaim.demo             # normal, suspicious, degraded case
+streamlit run app/portal.py          # human review queue + dashboard
+python -m eval.run_eval --pipeline real --split test-split</pre>
+<p>All data is synthetic. VehiDE photos (training only) are not committed. No keys or personal data in the repository.</p>
+
+</body>
+</html>
